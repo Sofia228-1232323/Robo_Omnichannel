@@ -19,6 +19,9 @@ class Config:
     # Прокси
     PROXY_URL: str = os.getenv("PROXY_URL", "")
 
+    # Зеркало Telegram Bot API (если пусто - используется api.telegram.org)
+    TELEGRAM_API_URL: str = os.getenv("TELEGRAM_API_URL", "")
+
     # Заглушки для HelpDesk
     HELPDESK_API_URL: str = os.getenv("HELPDESK_API_URL", "")
     HELPDESK_API_KEY: str = os.getenv("HELPDESK_API_KEY", "")

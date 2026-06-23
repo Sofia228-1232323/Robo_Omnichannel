@@ -50,3 +50,6 @@ Thumbs.db
 
 Прокси.txt
 Запуcк.txt
+test_api.py
+test_helpdesk.py
+test_tg_proxy.py

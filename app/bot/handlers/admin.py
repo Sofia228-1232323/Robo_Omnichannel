@@ -1,15 +1,15 @@
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from sqlalchemy import select, func, delete
+from sqlalchemy import select, delete
 from datetime import datetime, timedelta
 import logging
+import aiohttp
 
-from app.database.models import Object, Organization, ChatBinding, Log, Ticket, Robot
+from app.database.models import ChatBinding, Log
 from app.database.db import async_session_factory
 from app.config import config
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+from app.helpdesk.client import helpdesk_client
 
 router = Router()
 logger = logging.getLogger("robo_support_bot")
@@ -23,29 +23,16 @@ def get_main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="Статистика", callback_data="menu_stats"),
-            InlineKeyboardButton(text="Объекты", callback_data="menu_objects"),
+            InlineKeyboardButton(text="Заявки", callback_data="menu_tickets"),
         ],
         [
+            InlineKeyboardButton(text="Объекты", callback_data="menu_objects"),
             InlineKeyboardButton(text="Логи", callback_data="menu_logs"),
         ],
         [
-            InlineKeyboardButton(text="Справочники", callback_data="menu_catalogs"),
+            InlineKeyboardButton(text="Справочники", callback_data="menu_catalogs_info"),
         ],
     ])
-
-
-def get_catalogs_menu_keyboard() -> InlineKeyboardMarkup:
-    """Подменю справочников"""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Добавить организацию", callback_data="menu_add_org")],
-        [InlineKeyboardButton(text="Добавить объект", callback_data="menu_add_object")],
-        [InlineKeyboardButton(text="Добавить робота", callback_data="menu_add_robot")],
-        [InlineKeyboardButton(text="Назад", callback_data="menu_main")],
-    ])
-
-
-
-
 
 def get_back_keyboard() -> InlineKeyboardMarkup:
     """Кнопка 'Назад в главное меню'"""
@@ -53,16 +40,14 @@ def get_back_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="Назад", callback_data="menu_main")]
     ])
 
-
 MAIN_MENU_TEXT = (
     "<b>Robo_Omnichannel</b>\n"
     "<i>Система технической поддержки</i>\n\n"
     "Выберите раздел:\n\n"
-    "<i>Примечание:</i> Команды /attach и /unbind выполняются в группах"
+    "<i>Примечание:</i> Команды /attach и /unbind выполняются в группах.\n"
+    "<i>Справочники</i> (организации, объекты, роботы) управляются напрямую через Helpdesk."
 )
 
-
-# Вспомогательная функция для безопасного удаления сообщений
 async def safe_delete(message: Message):
     """Удаляет сообщение только если это группа"""
     if message.chat.type in ["group", "supergroup"]:
@@ -71,18 +56,14 @@ async def safe_delete(message: Message):
         except Exception:
             pass
 
-
-
 # ==========================================
-# ГЛАВНОЕ МЕНЮ (навигация через кнопки)
+# ГЛАВНОЕ МЕНЮ
 # ==========================================
 @router.message(Command("menu"))
 async def cmd_menu(message: Message, is_admin: bool):
-    """Команда /menu — показывает главное меню"""
     if not is_admin:
         await safe_delete(message)
         return
-
     await safe_delete(message)
     await message.bot.send_message(
         message.from_user.id,
@@ -91,121 +72,141 @@ async def cmd_menu(message: Message, is_admin: bool):
         parse_mode="HTML"
     )
 
-
-# --- Обработчики кнопок главного меню ---
-
 @router.callback_query(F.data == "menu_main")
 async def cb_menu_main(query: CallbackQuery, is_admin: bool):
-    """Возврат в главное меню"""
     if not is_admin:
         await query.answer("Нет прав", show_alert=True)
         return
     await query.message.edit_text(MAIN_MENU_TEXT, reply_markup=get_main_menu_keyboard(), parse_mode="HTML")
     await query.answer()
 
-
-# ==========================================
-# УНИВЕРСАЛЬНЫЕ ФУНКЦИИ (для команд и кнопок)
-# ==========================================
-
-def create_progress_bar(current: int, total: int, width: int = 15) -> str:
-    """Создает текстовый прогресс-бар"""
-    if total == 0:
-        return "[---------------] 0%"
-    filled = int(width * current / total)
-    bar = "█" * filled + "-" * (width - filled)
-    percent = int(100 * current / total)
-    return f"[{bar}] {percent}%"
-
-
-async def get_stats_text() -> str:
-    """Получает текст статистики (универсальная функция)"""
-    async with async_session_factory() as session:
-        total = await session.execute(select(func.count(Ticket.id)))
-        total_count = total.scalar()
-
-        status_query = await session.execute(
-            select(Ticket.status, func.count(Ticket.id)).group_by(Ticket.status)
-        )
-        status_counts = dict(status_query.all())
-
-        today = datetime.now().date()
-        today_query = await session.execute(
-            select(func.count(Ticket.id)).where(func.date(Ticket.created_at) == today)
-        )
-        today_count = today_query.scalar()
-
-        week_ago = datetime.now() - timedelta(days=7)
-        week_query = await session.execute(
-            select(func.count(Ticket.id)).where(Ticket.created_at >= week_ago)
-        )
-        week_count = week_query.scalar()
-
-    stats_text = (
-        "<b>Статистика заявок</b>\n"
+@router.callback_query(F.data == "menu_catalogs_info")
+async def cb_menu_catalogs_info(query: CallbackQuery, is_admin: bool):
+    if not is_admin:
+        await query.answer("Нет прав", show_alert=True)
+        return
+    await query.message.edit_text(
+        "<b>Справочники</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"<b>Всего заявок:</b> {total_count}\n"
-        f"<b>За сегодня:</b> {today_count}\n"
-        f"<b>За неделю:</b> {week_count}\n\n"
-        "<b>Распределение по статусам:</b>\n"
+        "Управление организациями, объектами и роботами теперь осуществляется напрямую через веб-интерфейс Helpdesk.\n"
+        "Бот автоматически подтягивает актуальные данные при привязке чатов.",
+        reply_markup=get_back_keyboard(),
+        parse_mode="HTML"
+    )
+    await query.answer()
+
+# ==========================================
+# СТАТИСТИКА ИЗ HELPDESK API
+# ==========================================
+async def get_helpdesk_stats_text() -> str:
+    """Получает статистику из Helpdesk API"""
+    try:
+        async with aiohttp.ClientSession() as session:
+            headers = {"Authorization": f"Token {config.HELPDESK_API_KEY}"}
+            url = f"{config.HELPDESK_API_URL}/api/v1/tickets/?limit=1000"
+            
+            async with session.get(url, headers=headers) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    tickets = data.get("results", [])
+                    
+                    total = len(tickets)
+                    
+                    # Считаем по статусам
+                    status_counts = {}
+                    for ticket in tickets:
+                        status = ticket.get('status', 'unknown')
+                        status_counts[status] = status_counts.get(status, 0) + 1
+                    
+                    # Считаем за сегодня
+                    today = datetime.now().date()
+                    today_count = 0
+                    for ticket in tickets:
+                        created = ticket.get('created', '')
+                        if created:
+                            try:
+                                created_dt = datetime.fromisoformat(created.replace('Z', '+00:00'))
+                                if created_dt.date() == today:
+                                    today_count += 1
+                            except:
+                                pass
+                    
+                    text = (
+                        f"<b>📊 Статистика заявок (Helpdesk)</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━━\n\n"
+                        f"<b>Всего заявок:</b> {total}\n"
+                        f"<b>За сегодня:</b> {today_count}\n\n"
+                        f"<b>По статусам:</b>\n"
+                    )
+                    
+                    status_emoji = {
+                        'new': '🆕',
+                        'pending': '⏳',
+                        'in_progress': '🔧',
+                        'assigned': '👤',
+                        'resolved': '✅',
+                        'closed': '🔒',
+                        'cancelled': '❌'
+                    }
+                    
+                    for status, count in sorted(status_counts.items()):
+                        emoji = status_emoji.get(status, '❓')
+                        text += f"{emoji} {status}: {count}\n"
+                    
+                    return text
+                else:
+                    return f"❌ Ошибка API: {response.status}"
+    
+    except Exception as e:
+        logger.error(f"Ошибка при получении статистики: {e}")
+        return f"❌ Ошибка: {str(e)}"
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message, is_admin: bool):
+    """Показать статистику из Helpdesk"""
+    if not is_admin:
+        await safe_delete(message)
+        return
+    await safe_delete(message)
+    
+    await message.bot.send_message(
+        message.from_user.id,
+        "⏳ Загружаю статистику из Helpdesk...",
+        parse_mode="HTML"
+    )
+    
+    stats_text = await get_helpdesk_stats_text()
+    
+    await message.bot.send_message(
+        message.from_user.id,
+        stats_text,
+        reply_markup=get_back_keyboard(),
+        parse_mode="HTML"
     )
 
-    for status, count in status_counts.items():
-        stats_text += f"{status.value}: {create_progress_bar(count, total_count)} ({count})\n"
 
-    return stats_text
-
-
-async def get_objects_text() -> str:
-    """Получает текст списка объектов"""
-    async with async_session_factory() as session:
-        orgs_result = await session.execute(select(Organization).order_by(Organization.name))
-        organizations = orgs_result.scalars().all()
-        
-        bindings_result = await session.execute(select(ChatBinding))
-        bindings = bindings_result.scalars().all()
-        org_bindings = {b.organization_id: b.chat_id for b in bindings if b.organization_id}
-
-    if not organizations:
-        return "База данных пуста."
-
-    text = "<b>Организации, объекты и роботы:</b>\n\n"
+@router.callback_query(F.data == "menu_stats")
+async def cb_menu_stats(query: CallbackQuery, is_admin: bool):
+    if not is_admin:
+        await query.answer("Нет прав", show_alert=True)
+        return
     
+    await query.answer("Загрузка статистики...")
     
-    for org in organizations:
-        objects_result = await session.execute(
-            select(Object).where(Object.organization_id == org.id).order_by(Object.name)
-        )
-        objects = objects_result.scalars().all()
-        
-        org_chat = org_bindings.get(org.id)
-        
-        text += f"<b>{org.name}</b>"
-        if org_chat:
-            text += f" [Чат: <code>{org_chat}</code>]"
-        text += "\n"
-        
-        for obj in objects:
-            robots_result = await session.execute(
-                select(Robot).where(Robot.object_id == obj.id)
-            )
-            robots = robots_result.scalars().all()
-            
-            text += f"  <b>{obj.name}</b> ({obj.address})\n"
-            
-            if robots:
-                for robot in robots:
-                    text += f"    - {robot.model} (SN: {robot.serial_number})\n"
-            else:
-                text += f"    Роботы не добавлены\n"
-        
-        text += "\n"
-
-    return text
+    stats_text = await get_helpdesk_stats_text()
+    
+    await query.message.edit_text(
+        stats_text,
+        reply_markup=get_back_keyboard(),
+        parse_mode="HTML"
+    )
 
 
+# ==========================================
+# ЛОГИ
+# ==========================================
 async def get_logs_text() -> str:
-    """Получает текст логов (универсальная функция)"""
     async with async_session_factory() as session:
         result = await session.execute(select(Log).order_by(Log.id.desc()).limit(5))
         logs = result.scalars().all()
@@ -213,40 +214,373 @@ async def get_logs_text() -> str:
     if not logs:
         return "Логи пусты."
 
-    text = "<b>Последние 5 действий в системе</b>\n"
-    text += "━━━━━━━━━━━━━━━━━━━━━\n\n"
+    text = "<b>Последние 5 действий в системе</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
     for log in logs:
         time = log.timestamp.strftime("%d.%m %H:%M")
         text += f"[{time}] {log.action_type}\n"
         if log.details:
             text += f"   {log.details}\n"
         text += "\n"
-
     return text
 
-
-# ==========================================
-# КОМАНДЫ (используют универсальные функции)
-# ==========================================
-
-@router.message(Command("stats"))
-async def cmd_stats(message: Message, is_admin: bool):
-    """Команда /stats"""
+@router.message(Command("logs"))
+async def cmd_logs(message: Message, is_admin: bool):
     if not is_admin:
         await safe_delete(message)
         return
-
     await safe_delete(message)
-    stats_text = await get_stats_text()
+    await message.bot.send_message(
+        message.from_user.id,
+        await get_logs_text(),
+        reply_markup=get_back_keyboard(),
+        parse_mode="HTML"
+    )
+
+@router.callback_query(F.data == "menu_logs")
+async def cb_menu_logs(query: CallbackQuery, is_admin: bool):
+    if not is_admin:
+        await query.answer("Нет прав", show_alert=True)
+        return
+    await query.message.edit_text(await get_logs_text(), reply_markup=get_back_keyboard(), parse_mode="HTML")
+    await query.answer()
+
+# ==========================================
+# ЗАЯВКИ ИЗ HELPDESK
+# ==========================================
+async def get_helpdesk_tickets_text(limit: int = 10) -> str:
+    """Получает список последних заявок из Helpdesk API"""
+    try:
+        async with aiohttp.ClientSession() as session:
+            headers = {"Authorization": f"Token {config.HELPDESK_API_KEY}"}
+            url = f"{config.HELPDESK_API_URL}/api/v1/tickets/?limit={limit}&ordering=-created"
+            
+            async with session.get(url, headers=headers) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    tickets = data.get("results", [])
+                    
+                    if not tickets:
+                        return "❌ Заявок пока нет"
+                    
+                    text = f"📋 <b>Последние заявки из Helpdesk (всего: {data.get('count', 0)}):</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+                    
+                    for ticket in tickets[:limit]:
+                        number = ticket.get('number', '?')
+                        title = ticket.get('title', 'Без заголовка')
+                        status = ticket.get('status', 'unknown')
+                        priority = ticket.get('priority', 'medium')
+                        created = ticket.get('created', '')
+                        
+                        # Информация о роботе
+                        device_name = ticket.get('device_name')
+                        robot_info = f"🤖 {device_name}" if device_name else "🤖 Робот не указан"
+                        
+                        # Форматируем дату
+                        if created:
+                            try:
+                                created_dt = datetime.fromisoformat(created.replace('Z', '+00:00'))
+                                created = created_dt.strftime("%d.%m.%Y %H:%M")
+                            except:
+                                created = "Не указана"
+                        else:
+                            created = "Не указана"
+                        
+                        # Перевод статусов
+                        status_translate = {
+                            'new': 'Новая',
+                            'pending': 'В ожидании',
+                            'in_progress': 'В работе',
+                            'assigned': 'Назначена',
+                            'resolved': 'Решена',
+                            'closed': 'Закрыта',
+                            'cancelled': 'Отменена'
+                        }
+                        status_ru = status_translate.get(status, status)
+                        
+                        # Перевод приоритетов
+                        priority_translate = {
+                            'critical': 'Критический',
+                            'high': 'Высокий',
+                            'medium': 'Средний',
+                            'low': 'Низкий'
+                        }
+                        priority_ru = priority_translate.get(priority, priority)
+                        
+                        # Эмодзи
+                        status_emoji = {
+                            'new': '🆕',
+                            'pending': '⏳',
+                            'in_progress': '🔧',
+                            'assigned': '👤',
+                            'resolved': '✅',
+                            'closed': '🔒',
+                            'cancelled': '❌'
+                        }.get(status, '❓')
+                        
+                        priority_emoji = {
+                            'critical': '🔴',
+                            'high': '🟠',
+                            'medium': '🟡',
+                            'low': '🟢'
+                        }.get(priority, '⚪')
+                        
+                        text += f"{status_emoji} <b>{number}</b>\n"
+                        text += f"📝 {title[:50]}{'...' if len(title) > 50 else ''}\n"
+                        text += f"{robot_info}\n"
+                        text += f"⚡ Приоритет: {priority_emoji} {priority_ru}\n"
+                        text += f"📊 Статус: {status_ru}\n"
+                        text += f"🕐 Дата: {created}\n\n"
+                    
+                    return text
+                else:
+                    return f"❌ Ошибка API: {response.status}"
+    
+    except Exception as e:
+        logger.error(f"Ошибка при получении заявок: {e}")
+        return f"❌ Ошибка: {str(e)}"
+
+
+@router.message(Command("tickets"))
+async def cmd_tickets(message: Message, is_admin: bool):
+    """Показать последние заявки из Helpdesk"""
+    if not is_admin:
+        await safe_delete(message)
+        return
+    await safe_delete(message)
     
     await message.bot.send_message(
         message.from_user.id,
-        stats_text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Назад", callback_data="menu_main")]
-        ]),
+        "⏳ Загружаю заявки из Helpdesk...",
         parse_mode="HTML"
     )
+    
+    tickets_text = await get_helpdesk_tickets_text()
+    
+    await message.bot.send_message(
+        message.from_user.id,
+        tickets_text,
+        reply_markup=get_back_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+@router.message(Command("ticket"))
+async def cmd_ticket_detail(message: Message, is_admin: bool):
+    """Показать детали конкретной заявки"""
+    if not is_admin:
+        await safe_delete(message)
+        return
+    
+    args = message.text.split(maxsplit=1)
+    if len(args) < 2:
+        await message.answer(
+            "Использование: /ticket <номер>\n"
+            "Пример: /ticket T-013"
+        )
+        return
+    
+    ticket_number = args[1].strip()
+    await message.answer(f"⏳ Ищу заявку {ticket_number}...")
+    
+    try:
+        async with aiohttp.ClientSession() as session:
+            headers = {"Authorization": f"Token {config.HELPDESK_API_KEY}"}
+            
+            # Шаг 1: Получаем ВСЕ заявки и ищем по номеру
+            url = f"{config.HELPDESK_API_URL}/api/v1/tickets/?limit=1000"
+            
+            async with session.get(url, headers=headers) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    all_tickets = data.get("results", [])
+                    
+                    # Ищем нужную заявку по номеру
+                    found_ticket = next((t for t in all_tickets if t.get("number") == ticket_number), None)
+                    
+                    if not found_ticket:
+                        await message.answer(f"❌ Заявка {ticket_number} не найдена")
+                        return
+                    
+                    ticket_id = found_ticket.get('id')
+                    logger.info(f"Найдена заявка {ticket_number}: ID={ticket_id}")
+                    
+                    # Шаг 2: Получаем ПОЛНУЮ информацию по ID
+                    async with session.get(
+                        f"{config.HELPDESK_API_URL}/api/v1/tickets/{ticket_id}/",
+                        headers=headers
+                    ) as detail_response:
+                        if detail_response.status == 200:
+                            ticket = await detail_response.json()
+                        else:
+                            ticket = found_ticket
+                    
+                    # Перевод статусов
+                    status_translate = {
+                        'new': 'Новая',
+                        'pending': 'В ожидании',
+                        'in_progress': 'В работе',
+                        'assigned': 'Назначена',
+                        'resolved': 'Решена',
+                        'closed': 'Закрыта',
+                        'cancelled': 'Отменена'
+                    }
+                    status = ticket.get('status', 'unknown')
+                    status_ru = status_translate.get(status, status)
+                    
+                    # Перевод приоритетов
+                    priority_translate = {
+                        'critical': 'Критический',
+                        'high': 'Высокий',
+                        'medium': 'Средний',
+                        'low': 'Низкий'
+                    }
+                    priority = ticket.get('priority', 'medium')
+                    priority_ru = priority_translate.get(priority, priority)
+                    
+                    # Форматируем даты
+                    created = ticket.get('created', '')
+                    modified = ticket.get('modified', '')
+                    
+                    if created:
+                        try:
+                            created_dt = datetime.fromisoformat(created.replace('Z', '+00:00'))
+                            created = created_dt.strftime("%d.%m.%Y %H:%M")
+                        except:
+                            created = "Не указана"
+                    else:
+                        created = "Не указана"
+                    
+                    if modified:
+                        try:
+                            modified_dt = datetime.fromisoformat(modified.replace('Z', '+00:00'))
+                            modified = modified_dt.strftime("%d.%m.%Y %H:%M")
+                        except:
+                            modified = "Не указана"
+                    else:
+                        modified = "Не указана"
+                    
+                    # Получаем описание (content)
+                    description = ticket.get('content')
+                    if description is None or (isinstance(description, str) and description.strip() == ''):
+                        description = 'Нет описания'
+                    else:
+                        description = str(description)
+                        if len(description) > 500:
+                            description = description[:497] + "..."
+                    
+                    # Информация о роботе
+                    device_name = ticket.get('device_name')
+                    device_serial = ticket.get('device_serial')
+                    device_model = ticket.get('device_model')
+                    device_manufacturer = ticket.get('device_manufacturer')
+                    device_url = ticket.get('device_url')
+                    
+                    # Формируем блок про робота
+                    if device_name:
+                        robot_block = (
+                            f"🤖 <b>Робот:</b>\n"
+                            f"   • Имя: {device_name}\n"
+                        )
+                        if device_model:
+                            robot_block += f"   • Модель: {device_model}\n"
+                        if device_serial:
+                            robot_block += f"   • Серийный номер: {device_serial}\n"
+                        if device_manufacturer:
+                            robot_block += f"   • Производитель: {device_manufacturer}\n"
+                        if device_url:
+                            robot_block += f"   • 🔗 <a href=\"{device_url}\">Ссылка на FMS</a>\n"
+                    else:
+                        robot_block = "🤖 <b>Робот:</b> Не указан\n"
+                    
+                    # Информация об объекте
+                    org_name = ticket.get('organization_name', 'Не указана')
+                    facility_name = ticket.get('facility_name', 'Не указан')
+                    facility_address = ticket.get('facility_address', '')
+                    
+                    # Информация о фото
+                    attachments = ticket.get('attachments', [])
+                    photo_block = f"📎 <b>Фото:</b> {len(attachments)} шт.\n" if attachments else ""
+                    
+                    # Формируем подробную информацию
+                    text = (
+                        f"📋 <b>Заявка {ticket.get('number')}</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━━\n\n"
+                        f"📝 <b>Заголовок:</b> {ticket.get('title', 'Без заголовка')}\n"
+                        f"📄 <b>Описание:</b> {description}\n\n"
+                        f"📊 <b>Статус:</b> {status_ru}\n"
+                        f"⚡ <b>Приоритет:</b> {priority_ru}\n\n"
+                        f"{robot_block}\n"
+                    )
+                    
+                    if photo_block:
+                        text += photo_block
+                    
+                    text += (
+                        f"\n🏢 <b>Организация:</b> {org_name}\n"
+                        f"📍 <b>Объект:</b> {facility_name}\n"
+                    )
+                    
+                    if facility_address:
+                        text += f"🗺 <b>Адрес:</b> {facility_address}\n"
+                    
+                    text += (
+                        f"\n🕐 <b>Создана:</b> {created}\n"
+                        f"🔄 <b>Обновлена:</b> {modified}"
+                    )
+                    
+                    await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
+                else:
+                    await message.answer(f"❌ Ошибка API: {response.status}")
+    
+    except Exception as e:
+        logger.error(f"Ошибка при получении заявки: {e}", exc_info=True)
+        await message.answer(f"❌ Ошибка: {str(e)}")
+
+
+@router.callback_query(F.data == "menu_tickets")
+async def cb_menu_tickets(query: CallbackQuery, is_admin: bool):
+    """Кнопка меню 'Заявки'"""
+    if not is_admin:
+        await query.answer("Нет прав", show_alert=True)
+        return
+    
+    await query.answer("Загрузка заявок...")
+    
+    tickets_text = await get_helpdesk_tickets_text()
+    
+    await query.message.edit_text(
+        tickets_text,
+        reply_markup=get_back_keyboard(),
+        parse_mode="HTML"
+    )
+
+# ==========================================
+# СПИСОК ОБЪЕКТОВ ИЗ HELPDESK
+# ==========================================
+async def get_objects_text() -> str:
+    """Получает красивый список объектов из Helpdesk API"""
+    facilities = await helpdesk_client.get_facilities()
+    
+    if not facilities:
+        return "⚠️ Не удалось получить список объектов из Helpdesk.\nПроверьте подключение и API ключ."
+
+    text = "<b>Список объектов (из Helpdesk):</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+    
+    # Показываем первые 15 объектов
+    display_limit = 15
+    for fac in facilities[:display_limit]:
+        org_name = fac.get("organization_name", "Неизвестная организация")
+        fac_name = fac.get("name", "Без названия")
+        address = fac.get("address", "Адрес не указан")
+        
+        text += f"🏢 <b>{org_name}</b>\n"
+        text += f"   📍 <i>{fac_name}</i> ({address})\n\n"
+        
+    if len(facilities) > display_limit:
+        text += f"<i>... и ещё {len(facilities) - display_limit} объектов.</i>\n"
+        
+    text += "\n<i>Полный список доступен в веб-интерфейсе Helpdesk.</i>"
+    return text
 
 
 @router.message(Command("objects"))
@@ -255,60 +589,22 @@ async def cmd_objects(message: Message, is_admin: bool):
     if not is_admin:
         await safe_delete(message)
         return
-
     await safe_delete(message)
+    
+    await message.bot.send_message(
+        message.from_user.id,
+        "<b>Загрузка списка объектов...</b>\n Пожалуйста, подождите.",
+        parse_mode="HTML"
+    )
+    
     objects_text = await get_objects_text()
     
     await message.bot.send_message(
         message.from_user.id,
         objects_text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Назад", callback_data="menu_main")]
-        ]),
+        reply_markup=get_back_keyboard(),
         parse_mode="HTML"
     )
-
-
-@router.message(Command("logs"))
-async def cmd_logs(message: Message, is_admin: bool):
-    """Команда /logs"""
-    if not is_admin:
-        await safe_delete(message)
-        return
-
-    await safe_delete(message)
-    logs_text = await get_logs_text()
-    
-    await message.bot.send_message(
-        message.from_user.id,
-        logs_text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Назад", callback_data="menu_main")]
-        ]),
-        parse_mode="HTML"
-    )
-
-
-# ==========================================
-# КНОПКИ МЕНЮ (используют те же функции)
-# ==========================================
-
-@router.callback_query(F.data == "menu_stats")
-async def cb_menu_stats(query: CallbackQuery, is_admin: bool):
-    """Кнопка меню 'Статистика'"""
-    if not is_admin:
-        await query.answer("Нет прав", show_alert=True)
-        return
-    
-    stats_text = await get_stats_text()
-    await query.message.edit_text(
-        stats_text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Назад", callback_data="menu_main")]
-        ]),
-        parse_mode="HTML"
-    )
-    await query.answer()
 
 
 @router.callback_query(F.data == "menu_objects")
@@ -318,168 +614,48 @@ async def cb_menu_objects(query: CallbackQuery, is_admin: bool):
         await query.answer("Нет прав", show_alert=True)
         return
     
-    objects_text = await get_objects_text()  # 🔥 Без распаковки!
+    await query.answer("Загрузка данных...")
+    
+    await query.message.edit_text(
+        "<b>Загрузка списка объектов...</b>\n⏳ Пожалуйста, подождите.",
+        parse_mode="HTML"
+    )
+    
+    objects_text = await get_objects_text()
+    
     await query.message.edit_text(
         objects_text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Назад", callback_data="menu_main")]
-        ]),
+        reply_markup=get_back_keyboard(),
         parse_mode="HTML"
     )
-    await query.answer()
-
-
-@router.callback_query(F.data == "menu_logs")
-async def cb_menu_logs(query: CallbackQuery, is_admin: bool):
-    """Кнопка меню 'Логи'"""
-    if not is_admin:
-        await query.answer("Нет прав", show_alert=True)
-        return
-    
-    logs_text = await get_logs_text()
-    await query.message.edit_text(
-        logs_text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Назад", callback_data="menu_main")]
-        ]),
-        parse_mode="HTML"
-    )
-    await query.answer()
-
-@router.callback_query(F.data == "menu_catalogs")
-async def cb_menu_catalogs(query: CallbackQuery, is_admin: bool):
-    """Подменю справочников"""
-    if not is_admin:
-        await query.answer("Нет прав", show_alert=True)
-        return
-    await query.message.edit_text(
-        "<b>Справочники</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "Выберите действие:",
-        reply_markup=get_catalogs_menu_keyboard(),
-        parse_mode="HTML"
-    )
-    await query.answer()
-
-
-
-
-
-# --- Обработчики кнопок подменю "Справочники" ---
-
-@router.callback_query(F.data == "menu_add_org")
-async def cb_menu_add_org(query: CallbackQuery, state: FSMContext, is_admin: bool):
-    """Запуск добавления организации из меню"""
-    if not is_admin:
-        await query.answer("Нет прав", show_alert=True)
-        return
-    await query.message.edit_text(
-        "<b>Добавление организации</b>\n\n"
-        "Введите название организации:",
-        parse_mode="HTML"
-    )
-    await state.set_state(AddOrgState.waiting_for_name)
-    await query.answer()
-
-
-@router.callback_query(F.data == "menu_add_object")
-async def cb_menu_add_object(query: CallbackQuery, state: FSMContext, is_admin: bool):
-    """Запуск добавления объекта из меню"""
-    if not is_admin:
-        await query.answer("Нет прав", show_alert=True)
-        return
-
-    async with async_session_factory() as session:
-        result = await session.execute(select(Organization).order_by(Organization.name))
-        orgs = result.scalars().all()
-
-    if not orgs:
-        await query.message.edit_text(
-            "[ВНИМАНИЕ] Сначала добавьте организацию через /add_org",
-            reply_markup=get_back_keyboard()
-        )
-        await query.answer()
-        return
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[])
-    for org in orgs:
-        keyboard.inline_keyboard.append([
-            InlineKeyboardButton(text=org.name, callback_data=f"add_obj_org_{org.id}")
-        ])
-    keyboard.inline_keyboard.append([InlineKeyboardButton(text="Назад", callback_data="menu_catalogs")])
-
-    await query.message.edit_text(
-        "<b>Добавление объекта</b>\n\nВыберите организацию:",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
-    await state.set_state(AddObjectState.waiting_for_org)
-    await query.answer()
-
-
-@router.callback_query(F.data == "menu_add_robot")
-async def cb_menu_add_robot(query: CallbackQuery, state: FSMContext, is_admin: bool):
-    """Запуск добавления робота из меню"""
-    if not is_admin:
-        await query.answer("Нет прав", show_alert=True)
-        return
-
-    async with async_session_factory() as session:
-        result = await session.execute(select(Organization).order_by(Organization.name))
-        orgs = result.scalars().all()
-
-    if not orgs:
-        await query.message.edit_text(
-            "[ВНИМАНИЕ] Сначала добавьте организацию через /add_org",
-            reply_markup=get_back_keyboard()
-        )
-        await query.answer()
-        return
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[])
-    for org in orgs:
-        keyboard.inline_keyboard.append([
-            InlineKeyboardButton(text=org.name, callback_data=f"add_robot_org_{org.id}")
-        ])
-    keyboard.inline_keyboard.append([InlineKeyboardButton(text="Назад", callback_data="menu_catalogs")])
-
-    await query.message.edit_text(
-        "<b>Добавление робота</b>\n\nВыберите организацию:",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
-    await state.set_state(AddRobotState.waiting_for_object)
-    await query.answer()
-
-
 
 # ==========================================
-# 1. КОМАНДА /attach (Привязка чата)
+# ПРИВЯЗКА ЧАТОВ
 # ==========================================
 @router.message(Command("attach"), F.chat.type.in_({"group", "supergroup"}))
 async def cmd_attach(message: Message, is_admin: bool):
     if not is_admin:
         await safe_delete(message)
         return
-
     await safe_delete(message)
 
     chat_id = message.chat.id
-    chat_title = message.chat.title
+    chat_title = message.chat.title or "Без названия"
 
-    async with async_session_factory() as session:
-        result = await session.execute(select(Organization).order_by(Organization.name))
-        orgs = result.scalars().all()
-
+    orgs = await helpdesk_client.get_organizations()
     if not orgs:
-        await message.bot.send_message(message.from_user.id, "[ВНИМАНИЕ] Список организаций пуст.")
+        await message.bot.send_message(
+            message.from_user.id, 
+            "[ВНИМАНИЕ] Не удалось получить список организаций из Helpdesk. Проверьте API ключ и URL."
+        )
         return
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[])
     for org in orgs:
-        btn_text = org.name[:60]
+        btn_text = org.get("name", "Без названия")[:60]
+        org_id = org.get("id")
         keyboard.inline_keyboard.append([
-            InlineKeyboardButton(text=btn_text, callback_data=f"bind_select_org_{chat_id}_{org.id}")
+            InlineKeyboardButton(text=btn_text, callback_data=f"bind_select_org_{chat_id}_{org_id}")
         ])
 
     await message.bot.send_message(
@@ -503,80 +679,74 @@ async def cb_bind_select_org(query: CallbackQuery, is_admin: bool):
     chat_id = int(parts[3])
     org_id = int(parts[4])
 
-    async with async_session_factory() as session:
-        org = await session.execute(select(Organization).where(Organization.id == org_id))
-        org = org.scalar_one()
+    facilities = await helpdesk_client.get_facilities(organization_id=org_id)
+    orgs = await helpdesk_client.get_organizations()
+    org_name = next((org.get("name") for org in orgs if org.get("id") == org_id), "Неизвестная организация")
+
+    if len(facilities) == 1:
+        facility = facilities[0]
+        facility_id = facility.get("id")
+        facility_name = facility.get("name", "Без названия")
         
-        objects_count = await session.execute(
-            select(func.count(Object.id)).where(Object.organization_id == org_id)
+        async with async_session_factory() as session:
+            binding = await session.execute(select(ChatBinding).where(ChatBinding.chat_id == chat_id))
+            binding = binding.scalar_one_or_none()
+            
+            if binding:
+                binding.helpdesk_organization_id = org_id
+                binding.helpdesk_facility_id = facility_id
+                action = f"обновлена (орг: {org_name}, объект: {facility_name})"
+            else:
+                binding = ChatBinding(chat_id=chat_id, helpdesk_organization_id=org_id, helpdesk_facility_id=facility_id)
+                action = f"создана (орг: {org_name}, объект: {facility_name})"
+                session.add(binding)
+                
+            log_entry = Log(action_type="attach_chat", user_id=query.from_user.id, chat_id=chat_id, details=f"Привязка {action}")
+            session.add(log_entry)
+            await session.commit()
+        
+        await query.message.edit_text(f"[OK] Привязка чата (ID: {chat_id}) успешно {action}!")
+        await query.answer("Объект выбран автоматически")
+        
+    elif len(facilities) > 1:
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[])
+        for facility in facilities:
+            btn_text = facility.get("name", "Без названия")[:60]
+            facility_id = facility.get("id")
+            keyboard.inline_keyboard.append([
+                InlineKeyboardButton(text=btn_text, callback_data=f"bind_final_facility_{chat_id}_{org_id}_{facility_id}")
+            ])
+        
+        await query.message.edit_text(
+            f"<b>{org_name}</b>\nВыберите объект:", 
+            reply_markup=keyboard, 
+            parse_mode="HTML"
         )
-        objects_count = objects_count.scalar()
+        await query.answer()
+    else:
+        async with async_session_factory() as session:
+            binding = await session.execute(select(ChatBinding).where(ChatBinding.chat_id == chat_id))
+            binding = binding.scalar_one_or_none()
+            
+            if binding:
+                binding.helpdesk_organization_id = org_id
+                binding.helpdesk_facility_id = None
+                action = f"обновлена (организация: {org_name})"
+            else:
+                binding = ChatBinding(chat_id=chat_id, helpdesk_organization_id=org_id, helpdesk_facility_id=None)
+                action = f"создана (организация: {org_name})"
+                session.add(binding)
+                
+            log_entry = Log(action_type="attach_chat", user_id=query.from_user.id, chat_id=chat_id, details=f"Привязка {action}")
+            session.add(log_entry)
+            await session.commit()
         
-        result = await session.execute(select(ChatBinding).where(ChatBinding.chat_id == chat_id))
-        binding = result.scalar_one_or_none()
-
-        if objects_count == 1:
-            single_obj = await session.execute(select(Object).where(Object.organization_id == org_id))
-            single_obj = single_obj.scalar_one()
-            
-            if binding:
-                binding.organization_id = org_id
-                binding.object_id = single_obj.id
-                action = f"обновлена (организация: {org.name}, объект: {single_obj.name})"
-            else:
-                binding = ChatBinding(chat_id=chat_id, organization_id=org_id, object_id=single_obj.id)
-                action = f"создана (организация: {org.name}, объект: {single_obj.name})"
-                session.add(binding)
-                
-            log_entry = Log(action_type="attach_chat", user_id=query.from_user.id, chat_id=chat_id, details=f"Привязка {action}")
-            session.add(log_entry)
-            await session.commit()
-            
-            await query.message.edit_text(f"[OK] Привязка чата (ID: {chat_id}) успешно {action}!")
-            await query.answer("Объект выбран автоматически")
-
-        elif objects_count > 1:
-            objs_result = await session.execute(
-                select(Object).where(Object.organization_id == org_id).order_by(Object.name)
-            )
-            objs = objs_result.scalars().all()
-            
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[])
-            for obj in objs:
-                btn_text = obj.name[:60]
-                if len(btn_text) > 60:
-                    btn_text = btn_text[:57] + "..."
-                keyboard.inline_keyboard.append([
-                    InlineKeyboardButton(text=btn_text, callback_data=f"bind_final_obj_{chat_id}_{org_id}_{obj.id}")
-                ])
-                
-            await query.message.edit_text(
-                f"<b>{org.name}</b>\nВыберите объект:", 
-                reply_markup=keyboard, 
-                parse_mode="HTML"
-            )
-            await query.answer()
-            
-        else:
-            if binding:
-                binding.organization_id = org_id
-                binding.object_id = None
-                action = f"обновлена (организация: {org.name})"
-            else:
-                binding = ChatBinding(chat_id=chat_id, organization_id=org_id, object_id=None)
-                action = f"создана (организация: {org.name})"
-                session.add(binding)
-                
-            log_entry = Log(action_type="attach_chat", user_id=query.from_user.id, chat_id=chat_id, details=f"Привязка {action}")
-            session.add(log_entry)
-            await session.commit()
-            
-            await query.message.edit_text(f"[OK] Привязка чата (ID: {chat_id}) успешно {action}!")
-            await query.answer()
+        await query.message.edit_text(f"[OK] Привязка чата (ID: {chat_id}) успешно {action}!")
+        await query.answer()
 
 
-@router.callback_query(F.data.regexp(r"^bind_final_obj_(-?\d+)_(\d+)_(\d+)$"))
-async def cb_bind_final_obj(query: CallbackQuery, is_admin: bool):
+@router.callback_query(F.data.regexp(r"^bind_final_facility_(-?\d+)_(\d+)_(\d+)$"))
+async def cb_bind_final_facility(query: CallbackQuery, is_admin: bool):
     if not is_admin:
         await query.answer("Нет прав", show_alert=True)
         return
@@ -584,22 +754,25 @@ async def cb_bind_final_obj(query: CallbackQuery, is_admin: bool):
     parts = query.data.split("_")
     chat_id = int(parts[3])
     org_id = int(parts[4])
-    obj_id = int(parts[5])
+    facility_id = int(parts[5])
+
+    orgs = await helpdesk_client.get_organizations()
+    org_name = next((org.get("name") for org in orgs if org.get("id") == org_id), "Неизвестная организация")
+    
+    facilities = await helpdesk_client.get_facilities(organization_id=org_id)
+    facility_name = next((f.get("name") for f in facilities if f.get("id") == facility_id), "Неизвестный объект")
 
     async with async_session_factory() as session:
-        obj = await session.execute(select(Object).where(Object.id == obj_id))
-        obj = obj.scalar_one()
-        
-        result = await session.execute(select(ChatBinding).where(ChatBinding.chat_id == chat_id))
-        binding = result.scalar_one_or_none()
+        binding = await session.execute(select(ChatBinding).where(ChatBinding.chat_id == chat_id))
+        binding = binding.scalar_one_or_none()
 
         if binding:
-            binding.object_id = obj_id
-            binding.organization_id = obj.organization_id
-            action = f"обновлена (объект: {obj.name})"
+            binding.helpdesk_organization_id = org_id
+            binding.helpdesk_facility_id = facility_id
+            action = f"обновлена (объект: {facility_name})"
         else:
-            binding = ChatBinding(chat_id=chat_id, object_id=obj_id, organization_id=obj.organization_id)
-            action = f"создана (объект: {obj.name})"
+            binding = ChatBinding(chat_id=chat_id, helpdesk_organization_id=org_id, helpdesk_facility_id=facility_id)
+            action = f"создана (объект: {facility_name})"
             session.add(binding)
 
         log_entry = Log(
@@ -615,16 +788,14 @@ async def cb_bind_final_obj(query: CallbackQuery, is_admin: bool):
     await query.answer()
 
 
-
 # ==========================================
-# 4. КОМАНДА /unbind (Отвязать чат)
+# ОТВЯЗКА ЧАТА
 # ==========================================
 @router.message(Command("unbind"), F.chat.type.in_({"group", "supergroup"}))
 async def cmd_unbind(message: Message, is_admin: bool):
     if not is_admin:
         await safe_delete(message)
         return
-
     await safe_delete(message)
 
     chat_id = message.chat.id
@@ -642,314 +813,21 @@ async def cmd_unbind(message: Message, is_admin: bool):
             await message.bot.send_message(message.from_user.id, "[ВНИМАНИЕ] Этот чат не был привязан.")
 
 
-
 # ==========================================
-# FSM ДЛЯ ДОБАВЛЕНИЯ СПРАВОЧНИКОВ
-# ==========================================
-class AddOrgState(StatesGroup):
-    waiting_for_name = State()
-
-class AddObjectState(StatesGroup):
-    waiting_for_org = State()
-    waiting_for_name = State()
-    waiting_for_address = State()
-
-class AddRobotState(StatesGroup):
-    waiting_for_object = State()
-    waiting_for_model = State()
-    waiting_for_serial = State()
-
-# ==========================================
-# 6. КОМАНДА /add_org (Добавить организацию)
-# ==========================================
-@router.message(Command("add_org"))
-async def cmd_add_org(message: Message, state: FSMContext, is_admin: bool):
-    if not is_admin:
-        await safe_delete(message)
-        return
-
-    await safe_delete(message)
-    
-    await message.bot.send_message(
-        message.from_user.id,
-        "<b>Добавление организации</b>\n\n"
-        "Введите название организации:",
-        parse_mode="HTML"
-    )
-    await state.set_state(AddOrgState.waiting_for_name)
-
-@router.message(AddOrgState.waiting_for_name)
-async def process_add_org(message: Message, state: FSMContext):
-    org_name = message.text.strip()
-    
-    async with async_session_factory() as session:
-        existing = await session.execute(select(Organization).where(Organization.name == org_name))
-        if existing.scalar_one_or_none():
-            await message.reply(f"[ВНИМАНИЕ] Организация '{org_name}' уже существует!")
-            await state.clear()
-            return
-        
-        new_org = Organization(name=org_name)
-        session.add(new_org)
-        await session.commit()
-        await session.refresh(new_org)
-        
-        log_entry = Log(
-            action_type="add_organization",
-            user_id=message.from_user.id,
-            details=f"Добавлена организация: {org_name} (ID: {new_org.id})"
-        )
-        session.add(log_entry)
-        await session.commit()
-
-    await message.reply(f"[OK] Организация '{org_name}' успешно добавлена! (ID: {new_org.id})")
-    await state.clear()
-
-# ==========================================
-# 7. КОМАНДА /add_object (Добавить объект)
-# ==========================================
-@router.message(Command("add_object"))
-async def cmd_add_object(message: Message, state: FSMContext, is_admin: bool):
-    if not is_admin:
-        await safe_delete(message)
-        return
-
-    await safe_delete(message)
-
-    async with async_session_factory() as session:
-        result = await session.execute(select(Organization).order_by(Organization.name))
-        orgs = result.scalars().all()
-
-    if not orgs:
-        await message.bot.send_message(message.from_user.id, "[ВНИМАНИЕ] Сначала добавьте организацию через /add_org")
-        return
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[])
-    for org in orgs:
-        keyboard.inline_keyboard.append([
-            InlineKeyboardButton(text=org.name, callback_data=f"add_obj_org_{org.id}")
-        ])
-
-    await message.bot.send_message(
-        message.from_user.id,
-        "<b>Добавление объекта</b>\n\n"
-        "Выберите организацию:",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
-    await state.set_state(AddObjectState.waiting_for_org)
-
-@router.callback_query(F.data.startswith("add_obj_org_"))
-async def cb_add_obj_org(query: CallbackQuery, state: FSMContext, is_admin: bool):
-    if not is_admin:
-        await query.answer("Нет прав", show_alert=True)
-        return
-
-    org_id = int(query.data.replace("add_obj_org_", ""))
-    await state.update_data(org_id=org_id)
-    await state.set_state(AddObjectState.waiting_for_name)
-    
-    await query.message.edit_text("Введите название объекта:")
-    await query.answer()
-
-@router.message(AddObjectState.waiting_for_name)
-async def process_add_obj_name(message: Message, state: FSMContext):
-    await state.update_data(obj_name=message.text.strip())
-    await state.set_state(AddObjectState.waiting_for_address)
-    await message.reply("Введите адрес объекта:")
-
-@router.message(AddObjectState.waiting_for_address)
-async def process_add_obj_address(message: Message, state: FSMContext):
-    user_data = await state.get_data()
-    org_id = user_data['org_id']
-    obj_name = user_data['obj_name']
-    address = message.text.strip()
-
-    async with async_session_factory() as session:
-        new_obj = Object(name=obj_name, address=address, organization_id=org_id)
-        session.add(new_obj)
-        await session.commit()
-        await session.refresh(new_obj)
-
-        log_entry = Log(
-            action_type="add_object",
-            user_id=message.from_user.id,
-            details=f"Добавлен объект: {obj_name} (ID: {new_obj.id})"
-        )
-        session.add(log_entry)
-        await session.commit()
-
-    await message.reply(f"[OK] Объект '{obj_name}' успешно добавлен! (ID: {new_obj.id})")
-    await state.clear()
-
-# ==========================================
-# 8. КОМАНДА /add_robot (Добавить робота)
-# ==========================================
-@router.message(Command("add_robot"))
-async def cmd_add_robot(message: Message, state: FSMContext, is_admin: bool):
-    if not is_admin:
-        await safe_delete(message)
-        return
-
-    await safe_delete(message)
-
-    async with async_session_factory() as session:
-        result = await session.execute(select(Organization).order_by(Organization.name))
-        orgs = result.scalars().all()
-
-    if not orgs:
-        await message.bot.send_message(message.from_user.id, "[ВНИМАНИЕ] Сначала добавьте организацию через /add_org")
-        return
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[])
-    for org in orgs:
-        keyboard.inline_keyboard.append([
-            InlineKeyboardButton(text=org.name, callback_data=f"add_robot_org_{org.id}")
-        ])
-
-    await message.bot.send_message(
-        message.from_user.id,
-        "<b>Добавление робота</b>\n\n"
-        "Выберите организацию:",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
-    await state.set_state(AddRobotState.waiting_for_object)
-
-@router.callback_query(F.data.startswith("add_robot_org_"))
-async def cb_add_robot_org(query: CallbackQuery, state: FSMContext, is_admin: bool):
-    if not is_admin:
-        await query.answer("Нет прав", show_alert=True)
-        return
-
-    org_id = int(query.data.replace("add_robot_org_", ""))
-    await state.update_data(org_id=org_id)
-    
-    async with async_session_factory() as session:
-        objects_result = await session.execute(
-            select(Object).where(Object.organization_id == org_id).order_by(Object.name)
-        )
-        objects = objects_result.scalars().all()
-        
-        org_result = await session.execute(select(Organization).where(Organization.id == org_id))
-        org = org_result.scalar_one()
-
-    if len(objects) == 1:
-        await state.update_data(obj_id=objects[0].id)
-        await state.set_state(AddRobotState.waiting_for_model)
-        await query.message.edit_text(
-            f"Организация: <b>{org.name}</b>\n"
-            f"Объект: <b>{objects[0].name}</b> (выбран автоматически)\n\n"
-            f"Введите модель робота:",
-            parse_mode="HTML"
-        )
-        await query.answer("Объект выбран автоматически")
-        
-    elif len(objects) > 1:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[])
-        for obj in objects:
-            btn_text = obj.name[:60]
-            if len(btn_text) > 60:
-                btn_text = btn_text[:57] + "..."
-            keyboard.inline_keyboard.append([
-                InlineKeyboardButton(text=btn_text, callback_data=f"add_robot_obj_{org_id}_{obj.id}")
-            ])
-        
-        await query.message.edit_text(
-            f"Организация: <b>{org.name}</b>\n"
-            f"Выберите объект:",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
-        await query.answer()
-    else:
-        await query.message.edit_text(
-            f"[ВНИМАНИЕ] У организации '{org.name}' нет объектов!\n"
-            f"Сначала добавьте объект через /add_object"
-        )
-        await query.answer()
-
-
-@router.callback_query(F.data.regexp(r"^add_robot_obj_(\d+)_(\d+)$"))
-async def cb_add_robot_obj_select(query: CallbackQuery, state: FSMContext, is_admin: bool):
-    if not is_admin:
-        await query.answer("Нет прав", show_alert=True)
-        return
-
-    parts = query.data.split("_")
-    org_id = int(parts[3])
-    obj_id = int(parts[4])
-    
-    await state.update_data(org_id=org_id, obj_id=obj_id)
-    await state.set_state(AddRobotState.waiting_for_model)
-    
-    async with async_session_factory() as session:
-        obj_result = await session.execute(select(Object).where(Object.id == obj_id))
-        obj = obj_result.scalar_one()
-    
-    await query.message.edit_text(
-        f"Объект: <b>{obj.name}</b>\n\n"
-        f"Введите модель робота:",
-        parse_mode="HTML"
-    )
-    await query.answer()
-
-
-@router.message(AddRobotState.waiting_for_model)
-async def process_add_robot_model(message: Message, state: FSMContext):
-    await state.update_data(model=message.text.strip())
-    await state.set_state(AddRobotState.waiting_for_serial)
-    await message.reply("Введите серийный номер робота:")
-
-
-@router.message(AddRobotState.waiting_for_serial)
-async def process_add_robot_serial(message: Message, state: FSMContext):
-    user_data = await state.get_data()
-    obj_id = user_data['obj_id']
-    model = user_data['model']
-    serial = message.text.strip()
-
-    async with async_session_factory() as session:
-        existing = await session.execute(select(Robot).where(Robot.serial_number == serial))
-        if existing.scalar_one_or_none():
-            await message.reply(f"[ВНИМАНИЕ] Робот с серийным номером '{serial}' уже существует!")
-            await state.clear()
-            return
-
-        new_robot = Robot(model=model, serial_number=serial, object_id=obj_id)
-        session.add(new_robot)
-        await session.commit()
-        await session.refresh(new_robot)
-
-        log_entry = Log(
-            action_type="add_robot",
-            user_id=message.from_user.id,
-            details=f"Добавлен робот: {model} (SN: {serial}, ID: {new_robot.id})"
-        )
-        session.add(log_entry)
-        await session.commit()
-
-    await message.reply(f"[OK] Робот '{model}' (SN: {serial}) успешно добавлен! (ID: {new_robot.id})")
-    await state.clear()
-
-# ==========================================
-# 9. КОМАНДА /chat_info (Информация о привязке чата)
+# ИНФОРМАЦИЯ О ПРИВЯЗКЕ
 # ==========================================
 @router.message(Command("chat_info"), F.chat.type.in_({"group", "supergroup"}))
 async def cmd_chat_info(message: Message, is_admin: bool):
     if not is_admin:
         await safe_delete(message)
         return
-
     await safe_delete(message)
 
     chat_id = message.chat.id
-    chat_title = message.chat.title
+    chat_title = message.chat.title or "Без названия"
 
     async with async_session_factory() as session:
-        binding = await session.execute(
-            select(ChatBinding).where(ChatBinding.chat_id == chat_id)
-        )
+        binding = await session.execute(select(ChatBinding).where(ChatBinding.chat_id == chat_id))
         binding = binding.scalar_one_or_none()
 
         if not binding:
@@ -962,34 +840,24 @@ async def cmd_chat_info(message: Message, is_admin: bool):
             )
             return
 
-        org = None
-        if binding.organization_id:
-            org_result = await session.execute(select(Organization).where(Organization.id == binding.organization_id))
-            org = org_result.scalar_one()
+        org_name = "Не указана"
+        facility_name = "Не указан"
 
-        obj = None
-        if binding.object_id:
-            obj_result = await session.execute(select(Object).where(Object.id == binding.object_id))
-            obj = obj_result.scalar_one()
+        if binding.helpdesk_organization_id:
+            orgs = await helpdesk_client.get_organizations()
+            org = next((o for o in orgs if o.get("id") == binding.helpdesk_organization_id), None)
+            if org:
+                org_name = org.get("name", "Неизвестная организация")
 
-        robots_count = 0
-        if obj:
-            robots_result = await session.execute(select(func.count(Robot.id)).where(Robot.object_id == obj.id))
-            robots_count = robots_result.scalar()
+        if binding.helpdesk_facility_id:
+            facilities = await helpdesk_client.get_facilities(organization_id=binding.helpdesk_organization_id)
+            facility = next((f for f in facilities if f.get("id") == binding.helpdesk_facility_id), None)
+            if facility:
+                facility_name = facility.get("name", "Неизвестный объект")
 
         text = f"<b>Информация о чате</b>\n\n"
         text += f"Чат: {chat_title} (ID: {chat_id})\n\n"
-        
-        if org:
-            text += f"<b>Организация:</b> {org.name}\n"
-        else:
-            text += f"<b>Организация:</b> Не указана\n"
-        
-        if obj:
-            text += f"<b>Объект:</b> {obj.name} ({obj.address})\n"
-        else:
-            text += f"<b>Объект:</b> Не указан\n"
-        
-        text += f"<b>Роботов:</b> {robots_count}\n"
+        text += f"<b>Организация:</b> {org_name}\n"
+        text += f"<b>Объект:</b> {facility_name}\n"
 
     await message.bot.send_message(message.from_user.id, text, parse_mode="HTML")
