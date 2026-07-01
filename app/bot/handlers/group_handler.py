@@ -78,11 +78,22 @@ async def check_duplicate_in_helpdesk(description: str, facility_id: int | None 
 
 
 async def get_default_ticket_type_id() -> int:
-    """Получает ID первого доступного типа заявки из Helpdesk"""
+    """Получает ID типа 'Инцидент' или первый доступный"""
     ticket_types = await helpdesk_client.get_ticket_types()
-    if ticket_types:
-        return ticket_types[0].get("id")
-    raise ValueError("Не удалось получить типы заявок из Helpdesk. Проверьте API.")
+    
+    if not ticket_types:
+        raise ValueError("Не удалось получить типы заявок из Helpdesk.")
+    
+    # Ищем тип "Инцидент" (регистронезависимо)
+    for ticket_type in ticket_types:
+        name = ticket_type.get("name", "").lower()
+        if "инцидент" in name or "incident" in name:
+            logger.info(f"Найден тип заявки: {ticket_type.get('name')} (ID: {ticket_type.get('id')})")
+            return ticket_type.get("id")
+    
+    # Если не нашли — берём первый
+    logger.warning("Тип 'Инцидент' не найден, используем первый доступный")
+    return ticket_types[0].get("id")
 
 
 async def _upload_photo_background(
